@@ -48,6 +48,11 @@ class TerminalSession(
     private val lineBuf = StringBuilder()
     @Volatile private var cwdPath: String = home
     @Volatile private var escPending = false
+    private val escBuf = StringBuilder()
+    /** 特权模式没有 pty 自带历史，这里自己记最近 100 条命令 */
+    private val privHistory = ArrayList<String>()
+    private var privHistoryPos = -1
+    private var privLineBackup = ""
 
     val home: String get() = File(appContext.filesDir, "home").absolutePath
 
@@ -153,15 +158,61 @@ class TerminalSession(
         prompt()
     }
 
+    private fun promptText(): String =
+        "\u001b[1;32m${if (Shell.engine == com.suibian.sunfile.data.ShellEngine.SU) "root" else "shell"}\u001b[0m:" +
+            "\u001b[1;34m$cwdPath\u001b[0m$ "
+
     private fun prompt() {
-        buffer.feed("\u001b[1;32m${if (Shell.engine == com.suibian.sunfile.data.ShellEngine.SU) "root" else "shell"}\u001b[0m:" +
-            "\u001b[1;34m$cwdPath\u001b[0m$ ")
+        buffer.feed(promptText())
+    }
+
+    /** 重画当前输入行（历史召回时用） */
+    private fun redrawLine() {
+        buffer.feed("\r\u001b[2K" + promptText() + lineBuf.toString())
+    }
+
+    private fun historyUp(): Boolean {
+        if (privHistory.isEmpty()) return false
+        if (privHistoryPos < 0 || privHistoryPos >= privHistory.size) {
+            privLineBackup = lineBuf.toString()
+            privHistoryPos = privHistory.size - 1
+        } else if (privHistoryPos > 0) {
+            privHistoryPos--
+        } else {
+            return false
+        }
+        lineBuf.setLength(0)
+        lineBuf.append(privHistory[privHistoryPos])
+        redrawLine()
+        return true
+    }
+
+    private fun historyDown(): Boolean {
+        if (privHistoryPos < 0 || privHistoryPos >= privHistory.size - 1) {
+            if (privHistoryPos < 0) return false
+            privHistoryPos = privHistory.size
+            lineBuf.setLength(0)
+            lineBuf.append(privLineBackup)
+            redrawLine()
+            return true
+        }
+        privHistoryPos++
+        lineBuf.setLength(0)
+        lineBuf.append(privHistory[privHistoryPos])
+        redrawLine()
+        return true
     }
 
     /** 特权模式的一行命令 */
     private fun execLine(raw: String) {
         val line = raw.trim()
         if (line.isEmpty()) { prompt(); return }
+        if (privHistory.lastOrNull() != line) {
+            privHistory.add(line)
+            if (privHistory.size > 100) privHistory.removeAt(0)
+        }
+        privHistoryPos = privHistory.size
+        privLineBackup = ""
         when {
             line == "exit" || line == "logout" -> {
                 running = false
@@ -353,12 +404,27 @@ class TerminalSession(
     private fun handlePrivilegedInput(text: String) {
         for (ch in text) {
             if (escPending) {
-                // 跳过方向键等 CSI 序列：行模式不支持历史滚动
-                if (ch in '@'..'~') escPending = false
+                // 收集 CSI 序列，只认上下方向键（历史召回），其余跳过
+                escBuf.append(ch)
+                if (ch in '@'..'~') {
+                    val seq = escBuf.toString()
+                    escBuf.clear()
+                    escPending = false
+                    when (seq) {
+                        "[A" -> historyUp()
+                        "[B" -> historyDown()
+                    }
+                } else if (escBuf.length > 8) {
+                    escBuf.clear()
+                    escPending = false
+                }
                 continue
             }
             when (ch) {
-                '\u001b' -> escPending = true
+                '\u001b' -> {
+                    escPending = true
+                    escBuf.clear()
+                }
                 '\r', '\n' -> {
                     buffer.feed("\r\n")
                     val line = lineBuf.toString()

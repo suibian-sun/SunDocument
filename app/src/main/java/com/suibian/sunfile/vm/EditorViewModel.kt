@@ -3,6 +3,8 @@ package com.suibian.sunfile.vm
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.suibian.sunfile.data.EditorDraft
+import com.suibian.sunfile.data.EditorDrafts
 import com.suibian.sunfile.data.FileRepo
 import com.suibian.sunfile.data.HistoryStore
 import com.suibian.sunfile.data.Revision
@@ -10,6 +12,8 @@ import com.suibian.sunfile.ui.editor.Lang
 import com.suibian.sunfile.ui.editor.Syntax
 import com.suibian.sunfile.ui.editor.SyntaxPlugins
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -50,7 +54,9 @@ data class EditorState(
     val loadingMore: Boolean = false,
     val bom: Boolean = false,
     /** 写出文件时使用的换行符：LF / CRLF */
-    val newline: String = "LF"
+    val newline: String = "LF",
+    /** 上次没保存就退出留下的草稿（与磁盘内容不同时才会带上） */
+    val pendingDraft: EditorDraft? = null
 ) {
     val dirty: Boolean get() = file != null && text != baseline
     val hasMore: Boolean get() = partial && loadedBytes < totalBytes
@@ -72,6 +78,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     private var lastSnapshotAt = 0L
     private var lastSnapshotLen = 0
     private var undoChars = 0L
+    private var draftJob: Job? = null
 
     private val maxUndoChars = 8L * 1024 * 1024
 
@@ -86,6 +93,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             )
             return
         }
+        draftJob?.cancel()
+        draftJob = null
         undoStack.clear()
         redoStack.clear()
         undoChars = 0
@@ -102,6 +111,13 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 runCatching { FileRepo.readTextSmart(file, encoding) }
             }
             content.onSuccess { c ->
+                val app = getApplication<Application>()
+                val draft = withContext(Dispatchers.IO) { EditorDrafts.load(app, file) }
+                // 草稿与磁盘内容完全一致就没必要打扰用户，顺手清掉
+                val usable = draft?.takeIf { !c.partial && it.text != c.text }
+                if (draft != null && usable == null) {
+                    withContext(Dispatchers.IO) { EditorDrafts.clear(app, file) }
+                }
                 _state.value = EditorState(
                     file = file,
                     text = c.text,
@@ -117,7 +133,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                     loadedBytes = c.loadedBytes,
                     partial = c.partial,
                     bom = c.bom,
-                    readOnly = false
+                    readOnly = false,
+                    pendingDraft = usable
                 )
                 lastSnapshotLen = c.text.length
             }.onFailure { e ->
@@ -174,6 +191,69 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             canUndo = !s.partial && undoStack.isNotEmpty(),
             canRedo = !s.partial && redoStack.isNotEmpty()
         )
+        scheduleDraft(text)
+    }
+
+    /**
+     * 停手 1.5 秒后把改动写成草稿。
+     * 这样即使应用被系统杀掉、或者用户选择「保留草稿并退出」，下次打开还能恢复。
+     */
+    private fun scheduleDraft(text: String) {
+        val s = _state.value
+        val file = s.file ?: return
+        if (s.loading || s.partial || text == s.baseline) return
+        draftJob?.cancel()
+        val app = getApplication<Application>()
+        draftJob = viewModelScope.launch {
+            delay(1500)
+            withContext(Dispatchers.IO) {
+                EditorDrafts.save(app, file, text, s.encoding, s.newline)
+            }
+        }
+    }
+
+    /** 立即保存草稿（「保留草稿并退出」用） */
+    fun keepDraft(text: String, onDone: () -> Unit = {}) {
+        val s = _state.value
+        val file = s.file ?: run { onDone(); return }
+        draftJob?.cancel()
+        draftJob = null
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                EditorDrafts.save(app, file, text, s.encoding, s.newline)
+            }
+            onDone()
+        }
+    }
+
+    /** 恢复草稿：保留磁盘内容作为 baseline，保存后才会真正覆盖文件 */
+    fun restoreDraft() {
+        val s = _state.value
+        val d = s.pendingDraft ?: return
+        pushUndo(s.text)
+        _state.value = s.copy(
+            text = d.text,
+            encoding = d.encoding,
+            newline = d.newline,
+            pendingDraft = null,
+            lineCount = d.text.count { it == '\n' } + 1,
+            syncToken = s.syncToken + 1,
+            canUndo = !s.partial,
+            canRedo = false
+        )
+        _toast.tryEmit("已恢复草稿，保存后生效")
+    }
+
+    fun discardDraft() {
+        val file = _state.value.file ?: return
+        draftJob?.cancel()
+        draftJob = null
+        val app = getApplication<Application>()
+        _state.value = _state.value.copy(pendingDraft = null)
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { EditorDrafts.clear(app, file) }
+        }
     }
 
     private fun pushUndo(text: String) {
@@ -229,6 +309,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             canUndo = true,
             canRedo = false
         )
+        scheduleDraft(text)
     }
 
     /**
@@ -287,6 +368,11 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 redoStack.clear()
                 undoChars = 0
                 lastSnapshotLen = content.length
+                draftJob?.cancel()
+                draftJob = null
+                withContext(Dispatchers.IO) {
+                    EditorDrafts.clear(getApplication(), file)
+                }
                 _state.value = _state.value.copy(
                     text = content,
                     baseline = content,
@@ -336,6 +422,12 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             result.onSuccess { target ->
+                draftJob?.cancel()
+                draftJob = null
+                val old = s.file
+                if (old != null && old.absolutePath != target.absolutePath) {
+                    withContext(Dispatchers.IO) { EditorDrafts.clear(getApplication(), old) }
+                }
                 _state.value = _state.value.copy(
                     file = target,
                     text = content,
@@ -397,6 +489,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun reset() {
+        draftJob?.cancel()
+        draftJob = null
         undoStack.clear()
         redoStack.clear()
         undoChars = 0

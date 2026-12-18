@@ -195,38 +195,69 @@ object Archives {
 
     // ---------------- 解压 ----------------
 
-    fun extractEntry(file: File, entryName: String, destDir: File, password: String? = null): File =
-        when (kindOf(file)) {
-            Kind.ZIP -> extractZip(file, entryName, destDir, password)
-            Kind.RAR -> extractRar(file, entryName, destDir, password)
-            Kind.SEVEN_Z -> extractSevenZ(file, entryName, destDir, password)
-            Kind.TAR, Kind.TAR_GZ, Kind.TAR_BZ2, Kind.TAR_XZ, Kind.TAR_SPLIT -> extractTar(file, entryName, destDir)
-            Kind.GZIP, Kind.BZIP2, Kind.XZ -> {
-                val out = unique(destDir, singleName(file))
-                decompressSingle(file).use { input ->
-                    BufferedOutputStream(FileOutputStream(out), 128 * 1024).use { o -> input.copyTo(o, 128 * 1024) }
-                }
-                out
+    /**
+     * 估算解压后要占多少空间。
+     * 优先用目录里登记的解压体积（准确）；条目读不出来时退回按包体积估。
+     */
+    private fun extractEstimate(file: File, password: String?, entryName: String? = null): Long {
+        val items = runCatching { entries(file, password) }.getOrNull()
+        if (items != null) {
+            val need = if (entryName != null) {
+                items.firstOrNull { !it.isDir && it.name == entryName }?.size ?: 0L
+            } else {
+                items.filter { !it.isDir }.sumOf { it.size }
             }
-            Kind.UNSUPPORTED -> throw IOException("暂不支持这种压缩格式")
+            if (need > 0) return need
         }
+        val base = file.length()
+        return if (entryName != null) base.coerceAtLeast(1L) else (base * 2).coerceAtLeast(1L)
+    }
+
+    fun extractEntry(file: File, entryName: String, destDir: File, password: String? = null): File {
+        SpaceGuard.require(destDir, extractEstimate(file, password, entryName), "解压")
+        try {
+            return when (kindOf(file)) {
+                Kind.ZIP -> extractZip(file, entryName, destDir, password)
+                Kind.RAR -> extractRar(file, entryName, destDir, password)
+                Kind.SEVEN_Z -> extractSevenZ(file, entryName, destDir, password)
+                Kind.TAR, Kind.TAR_GZ, Kind.TAR_BZ2, Kind.TAR_XZ, Kind.TAR_SPLIT -> extractTar(file, entryName, destDir)
+                Kind.GZIP, Kind.BZIP2, Kind.XZ -> {
+                    val out = unique(destDir, singleName(file))
+                    decompressSingle(file).use { input ->
+                        BufferedOutputStream(FileOutputStream(out), 128 * 1024).use { o -> input.copyTo(o, 128 * 1024) }
+                    }
+                    out
+                }
+                Kind.UNSUPPORTED -> throw IOException("暂不支持这种压缩格式")
+            }
+        } catch (e: Throwable) {
+            throw SpaceGuard.friendly(e, "解压")
+        }
+    }
 
     fun extractAll(
         file: File,
         destDir: File,
         password: String? = null,
         onProgress: (String, Int, Int) -> Unit = { _, _, _ -> }
-    ): Int = when (kindOf(file)) {
-        Kind.ZIP -> extractZipAll(file, destDir, password, onProgress)
-        Kind.RAR -> extractRarAll(file, destDir, password, onProgress)
-        Kind.SEVEN_Z -> extractSevenZAll(file, destDir, password, onProgress)
-        Kind.TAR, Kind.TAR_GZ, Kind.TAR_BZ2, Kind.TAR_XZ, Kind.TAR_SPLIT -> extractTarAll(file, destDir, onProgress)
-        Kind.GZIP, Kind.BZIP2, Kind.XZ -> {
-            val out = extractEntry(file, singleName(file), destDir, password)
-            onProgress(out.name, 1, 1)
-            1
+    ): Int {
+        SpaceGuard.require(destDir, extractEstimate(file, password), "解压")
+        try {
+            return when (kindOf(file)) {
+                Kind.ZIP -> extractZipAll(file, destDir, password, onProgress)
+                Kind.RAR -> extractRarAll(file, destDir, password, onProgress)
+                Kind.SEVEN_Z -> extractSevenZAll(file, destDir, password, onProgress)
+                Kind.TAR, Kind.TAR_GZ, Kind.TAR_BZ2, Kind.TAR_XZ, Kind.TAR_SPLIT -> extractTarAll(file, destDir, onProgress)
+                Kind.GZIP, Kind.BZIP2, Kind.XZ -> {
+                    val out = extractEntry(file, singleName(file), destDir, password)
+                    onProgress(out.name, 1, 1)
+                    1
+                }
+                Kind.UNSUPPORTED -> throw IOException("暂不支持这种压缩格式")
+            }
+        } catch (e: Throwable) {
+            throw SpaceGuard.friendly(e, "解压")
         }
-        Kind.UNSUPPORTED -> throw IOException("暂不支持这种压缩格式")
     }
 
     /** 读出单个条目的全部字节；[maxBytes] 为保护上限，超过则截断 */
@@ -474,6 +505,14 @@ object Archives {
         val total = entries.size
         var done = 0
         val lv = level.coerceIn(0, 9)
+        // 压缩后体积无法事先知道：仅存储按原体积算，其余按一半估算并提示。
+        // 宁可提前拦下明显不够的情况，也不要在写到 90% 时才抛异常。
+        val sourceBytes = entries.filter { !it.third }.sumOf { it.second.length() }
+        val estimate = if (lv == 0) sourceBytes else {
+            maxOf(sourceBytes / 2, minOf(sourceBytes, 1024L * 1024))
+        }
+        SpaceGuard.require(dest.parentFile ?: File("."), estimate, if (lv == 0) "压缩" else "压缩（按原体积一半估算）")
+        try {
         when (format) {
             Format.ZIP -> {
                 val pw = password?.takeIf { it.isNotEmpty() }
@@ -538,6 +577,9 @@ object Archives {
                     tout.finish()
                 }
             }
+        }
+        } catch (e: Throwable) {
+            throw SpaceGuard.friendly(e, "压缩")
         }
         return done
     }

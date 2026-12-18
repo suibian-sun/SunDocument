@@ -7,6 +7,7 @@ import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.suibian.sunfile.BuildConfig
+import com.suibian.sunfile.data.SpaceGuard
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -179,6 +180,8 @@ class ApkDownloader(private val context: Context) {
     ): File = withContext(Dispatchers.IO) {
         val routes = Accelerator.routes(info.apkUrl, useAccelerator)
         val target = targetFile(info.version)
+        // 更新包动辄十几 MB：先按 Release 公布的体积确认空间，避免下载到一半失败
+        SpaceGuard.require(target.parentFile ?: context.filesDir, info.size, "下载更新")
         var lastError: Exception? = null
         for ((index, route) in routes.withIndex()) {
             onStart(index, routes.size, route.label)
@@ -197,6 +200,9 @@ class ApkDownloader(private val context: Context) {
                     if (code !in 200..299) throw IOException("线路返回 HTTP $code")
                     var total = conn.contentLengthLong
                     if (total <= 0) total = info.size
+                    if (total > info.size) {
+                        SpaceGuard.require(target.parentFile ?: context.filesDir, total, "下载更新")
+                    }
                     var downloaded = 0L
                     var windowStart = System.currentTimeMillis()
                     var windowBytes = 0L
@@ -234,7 +240,8 @@ class ApkDownloader(private val context: Context) {
             }.onSuccess {
                 return@withContext it
             }.onFailure {
-                lastError = it as? Exception ?: IOException(it.message)
+                val friendly = SpaceGuard.friendly(it, "下载更新")
+                lastError = friendly as? Exception ?: IOException(friendly.message)
             }
             runCatching { if (tmp.exists()) tmp.delete() }
         }

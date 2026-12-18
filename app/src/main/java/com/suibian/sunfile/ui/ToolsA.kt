@@ -82,9 +82,31 @@ private data class AppItem(
     val version: String,
     val size: Long,
     val system: Boolean,
-    val icon: android.graphics.Bitmap?,
     val apkPath: String?
 )
+
+/**
+ * 图标缓存：按包名懒加载，只有真正滚到屏幕里的行才去解码图标。
+ * 之前一口气给几百个应用各画一张 96×96 位图，存储紧张时这一步又慢又吃内存，
+ * 页面就永远停在「正在读取应用列表…」。
+ */
+private object AppIconCache {
+    private val map = HashMap<String, android.graphics.Bitmap?>()
+
+    fun load(context: Context, pkg: String): android.graphics.Bitmap? {
+        synchronized(this) {
+            if (map.containsKey(pkg)) return map[pkg]
+        }
+        val bmp = runCatching {
+            context.packageManager.getApplicationIcon(pkg).toBitmap(96, 96)
+        }.getOrNull()
+        synchronized(this) {
+            if (map.size > 320) map.clear()
+            map[pkg] = bmp
+        }
+        return bmp
+    }
+}
 
 @Composable
 fun AppsPage(onBack: () -> Unit) {
@@ -93,11 +115,23 @@ fun AppsPage(onBack: () -> Unit) {
     var query by remember { mutableStateOf("") }
     var showSystem by remember { mutableStateOf(false) }
     var detail by remember { mutableStateOf<AppItem?>(null) }
+    var apps by remember { mutableStateOf<List<AppItem>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
+    var scanError by remember { mutableStateOf<String?>(null) }
     var tick by remember { androidx.compose.runtime.mutableIntStateOf(0) }
 
-    val apps by produceState(initialValue = emptyList<AppItem>(), tick) {
-        value = withContext(Dispatchers.IO) { loadApps(context) }
+    LaunchedEffect(tick) {
+        loading = true
+        scanError = null
+        val result = withContext(Dispatchers.IO) {
+            runCatching { loadApps(context) }
+        }
+        result.onSuccess {
+            apps = it
+        }.onFailure {
+            apps = emptyList()
+            scanError = it.message ?: "读取应用列表失败"
+        }
         loading = false
     }
 
@@ -110,12 +144,11 @@ fun AppsPage(onBack: () -> Unit) {
 
     ToolScaffold(
         title = "已安装应用",
-        subtitle = "${shown.size} / ${apps.size} 个应用",
+        subtitle = if (loading) "正在扫描…" else "${shown.size} / ${apps.size} 个应用",
         onBack = onBack,
         actions = {
             BarIcon(Icons.Outlined.Refresh, "重新扫描") {
-                loading = true
-                tick++
+                if (!loading) tick++
             }
         }
     ) {
@@ -129,7 +162,25 @@ fun AppsPage(onBack: () -> Unit) {
         }
         Hairline()
         if (loading) {
-            EmptyState("正在读取应用列表…")
+            EmptyState("正在读取应用列表…", "先列出应用信息，图标按需加载")
+        } else if (scanError != null) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
+                EmptyState("读取应用列表失败", scanError)
+                Text(
+                    "重试",
+                    color = SunColors.Accent,
+                    fontSize = 12.5.sp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { tick++ }
+                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                )
+            }
+        } else if (shown.isEmpty()) {
+            EmptyState(
+                if (apps.isEmpty()) "没有读取到应用" else "没有匹配的应用",
+                if (apps.isEmpty()) "可尝试重新扫描，或检查系统是否限制了应用列表访问" else null
+            )
         } else {
             LazyColumn(
                 Modifier.fillMaxSize(),
@@ -150,10 +201,12 @@ fun AppsPage(onBack: () -> Unit) {
                                 .background(SunColors.Surface2),
                             contentAlignment = Alignment.Center
                         ) {
-                            val bmp = app.icon
+                            val bmp by produceState<android.graphics.Bitmap?>(initialValue = null, app.pkg) {
+                                value = withContext(Dispatchers.IO) { AppIconCache.load(context, app.pkg) }
+                            }
                             if (bmp != null) {
                                 Image(
-                                    bmp.asImageBitmap(),
+                                    bmp!!.asImageBitmap(),
                                     null,
                                     modifier = Modifier.size(34.dp).clip(RoundedCornerShape(8.dp))
                                 )
@@ -297,28 +350,25 @@ fun AppsPage(onBack: () -> Unit) {
 
 private fun loadApps(context: Context): List<AppItem> {
     val pm = context.packageManager
-    val flags = if (Build.VERSION.SDK_INT >= 33) {
-        PackageManager.PackageInfoFlags.of(PackageManager.GET_META_DATA.toLong())
-    } else null
-    val infos = runCatching {
-        if (Build.VERSION.SDK_INT >= 33) pm.getInstalledPackages(flags!!)
-        else @Suppress("DEPRECATION") pm.getInstalledPackages(PackageManager.GET_META_DATA)
-    }.getOrDefault(emptyList())
+    // 只要包列表，不解码任何图标、也不读 META_DATA：这一步必须足够快，
+    // 打不开/超时的时候让异常抛给界面显示，而不是静默变成「0 个应用」。
+    val infos = if (Build.VERSION.SDK_INT >= 33) {
+        pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(0))
+    } else {
+        @Suppress("DEPRECATION")
+        pm.getInstalledPackages(0)
+    }
 
     return infos.mapNotNull { pi ->
-        val ai: ApplicationInfo = pi.applicationInfo ?: return@mapNotNull null
+        val ai: ApplicationInfo = runCatching { pi.applicationInfo }.getOrNull() ?: return@mapNotNull null
         val label = runCatching { pm.getApplicationLabel(ai).toString() }.getOrDefault(pi.packageName)
         val size = runCatching { File(ai.sourceDir).length() }.getOrDefault(0L)
-        val icon = runCatching {
-            ai.loadIcon(pm).toBitmap(96, 96)
-        }.getOrNull()
         AppItem(
             label = label,
             pkg = pi.packageName,
             version = pi.versionName ?: "-",
             size = size,
             system = (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0,
-            icon = icon,
             apkPath = ai.sourceDir
         )
     }.sortedBy { it.label.lowercase() }

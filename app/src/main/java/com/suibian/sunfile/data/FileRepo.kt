@@ -373,7 +373,13 @@ object FileRepo {
         onProgress: (String, Long, Long) -> Unit
     ) {
         val total = if (src.isFile) src.length() else dirSize(src)
-        copyRec(src, destDir, total, LongArray(1), keepTime, onProgress)
+        // 空间预检：复制会在目标分区多占一份同等体积，写满后再报错就太晚了
+        SpaceGuard.require(destDir, total, "复制")
+        try {
+            copyRec(src, destDir, total, LongArray(1), keepTime, onProgress)
+        } catch (e: Throwable) {
+            throw SpaceGuard.friendly(e, "复制")
+        }
         onProgress(src.name, total, total)
     }
 

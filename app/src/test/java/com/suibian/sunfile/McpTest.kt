@@ -46,4 +46,15 @@ class McpTest {
             assertTrue("缺少工具 $it", names.contains(it))
         }
     }
+
+    @Test
+    fun exposesApkAndArchiveTools() {
+        val names = Mcp.toolSchemas().map { it.first }
+        listOf(
+            "file_hash", "text_diff", "archive_read", "archive_extract",
+            "apk_manifest", "apk_resources", "apk_classes", "apk_sign"
+        ).forEach {
+            assertTrue("缺少工具 $it", names.contains(it))
+        }
+    }
 }

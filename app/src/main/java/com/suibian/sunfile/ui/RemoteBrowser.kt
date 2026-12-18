@@ -169,12 +169,17 @@ fun RemoteBrowserPage(
             progress.value = 0f
             val r = withContext(Dispatchers.IO) {
                 runCatching {
-                    val dir = File(context.cacheDir, "remote").apply { mkdirs() }
-                    val out = uniqueFile(dir, entry.name)
-                    currentFs!!.openInput(entry.path).use { input ->
-                        out.outputStream().use { o -> copyWithProgress(input, o, entry.size, progress) }
+                    try {
+                        val dir = File(context.cacheDir, "remote").apply { mkdirs() }
+                        com.suibian.sunfile.data.SpaceGuard.require(dir, entry.size, "下载")
+                        val out = uniqueFile(dir, entry.name)
+                        currentFs!!.openInput(entry.path).use { input ->
+                            out.outputStream().use { o -> copyWithProgress(input, o, entry.size, progress) }
+                        }
+                        out
+                    } catch (e: Throwable) {
+                        throw com.suibian.sunfile.data.SpaceGuard.friendly(e, "下载")
                     }
-                    out
                 }
             }
             busy.value = null
@@ -197,17 +202,22 @@ fun RemoteBrowserPage(
             progress.value = 0f
             val r = withContext(Dispatchers.IO) {
                 runCatching {
-                    val base = File(
-                        android.os.Environment.getExternalStoragePublicDirectory(
-                            android.os.Environment.DIRECTORY_DOWNLOADS
-                        ),
-                        "SunDocument/${mount.name}"
-                    ).apply { mkdirs() }
-                    val out = uniqueFile(base, entry.name)
-                    currentFs!!.openInput(entry.path).use { input ->
-                        out.outputStream().use { o -> copyWithProgress(input, o, entry.size, progress) }
+                    try {
+                        val base = File(
+                            android.os.Environment.getExternalStoragePublicDirectory(
+                                android.os.Environment.DIRECTORY_DOWNLOADS
+                            ),
+                            "SunDocument/${mount.name}"
+                        ).apply { mkdirs() }
+                        com.suibian.sunfile.data.SpaceGuard.require(base, entry.size, "下载")
+                        val out = uniqueFile(base, entry.name)
+                        currentFs!!.openInput(entry.path).use { input ->
+                            out.outputStream().use { o -> copyWithProgress(input, o, entry.size, progress) }
+                        }
+                        out
+                    } catch (e: Throwable) {
+                        throw com.suibian.sunfile.data.SpaceGuard.friendly(e, "下载")
                     }
-                    out
                 }
             }
             busy.value = null

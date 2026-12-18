@@ -1256,7 +1256,13 @@ fun EditorOverlay(
             containerColor = SunColors.Surface4,
             shape = SunShapes.Dialog,
             title = { Text("还有未保存的修改", color = SunColors.TextPrimary, fontSize = 17.sp) },
-            text = { Text("退出后本次修改会丢失，是否先保存？", color = SunColors.TextSecondary, fontSize = 12.sp) },
+            text = {
+                Text(
+                    "保存会把修改写回文件；「保留草稿」不写文件，下次打开这个文件时会提示恢复。",
+                    color = SunColors.TextSecondary,
+                    fontSize = 12.sp
+                )
+            },
             confirmButton = {
                 TextButton(onClick = {
                     vm.save(value.text) { ok ->
@@ -1273,15 +1279,59 @@ fun EditorOverlay(
                 }) { Text("保存并退出", color = SunColors.Accent, fontSize = 13.sp) }
             },
             dismissButton = {
-                TextButton(onClick = {
-                    exitConfirm = false
-                    scope.launch {
-                        visible = false
-                        delay(200)
-                        vm.reset()
-                        onClose()
-                    }
-                }) { Text("直接退出", color = SunColors.Danger, fontSize = 13.sp) }
+                Row {
+                    TextButton(onClick = {
+                        exitConfirm = false
+                        vm.keepDraft(value.text) {
+                            scope.launch {
+                                visible = false
+                                delay(200)
+                                vm.reset()
+                                onClose()
+                            }
+                        }
+                    }) { Text("保留草稿", color = SunColors.Accent, fontSize = 13.sp) }
+                    TextButton(onClick = {
+                        exitConfirm = false
+                        vm.discardDraft()
+                        scope.launch {
+                            visible = false
+                            delay(200)
+                            vm.reset()
+                            onClose()
+                        }
+                    }) { Text("丢弃", color = SunColors.Danger, fontSize = 13.sp) }
+                }
+            }
+        )
+    }
+
+    state.pendingDraft?.let { draft ->
+        val whenText = remember(draft.savedAt) {
+            java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault())
+                .format(java.util.Date(draft.savedAt))
+        }
+        AlertDialog(
+            onDismissRequest = { /* 必须明确选择恢复还是丢弃，避免误触丢稿 */ },
+            containerColor = SunColors.Surface4,
+            shape = SunShapes.Dialog,
+            title = { Text("发现未保存的草稿", color = SunColors.TextPrimary, fontSize = 17.sp) },
+            text = {
+                Text(
+                    "上次编辑于 $whenText，共 ${draft.chars} 字，与磁盘上的文件内容不同。是否恢复？",
+                    color = SunColors.TextSecondary,
+                    fontSize = 12.sp
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { vm.restoreDraft() }) {
+                    Text("恢复草稿", color = SunColors.Accent, fontSize = 13.sp)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { vm.discardDraft() }) {
+                    Text("丢弃草稿", color = SunColors.Danger, fontSize = 13.sp)
+                }
             }
         )
     }

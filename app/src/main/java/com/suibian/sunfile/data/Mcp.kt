@@ -8,6 +8,8 @@ import kotlinx.coroutines.flow.StateFlow
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.security.MessageDigest
+import java.util.zip.ZipFile
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -36,7 +38,8 @@ object Mcp {
         val token: String = "",
         val requests: Int = 0,
         val lastError: String? = null,
-        val logs: List<Log> = emptyList()
+        val logs: List<Log> = emptyList(),
+        val policy: McpPolicy = McpPolicy()
     )
 
     private const val PREFS = "sunfile_mcp"
@@ -56,25 +59,69 @@ object Mcp {
 
     fun autoStart(context: Context) {
         val sp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        if (!sp.getBoolean("enabled", false)) return
+        val policy = loadPolicy(sp)
         val port = sp.getInt("port", 8686)
         val token = sp.getString("token", "") ?: ""
-        start(context, port, token)
+        if (!sp.getBoolean("enabled", false)) {
+            // 即使服务没开，也要把上次保存的端口 / 令牌 / 策略读回来，
+            // 否则重启应用后打开 MCP 页面看到的是一份空白策略，一改就把旧规则覆盖了
+            _state.value = _state.value.copy(port = port, token = token, policy = policy)
+            return
+        }
+        start(context, port, token, policy)
     }
 
-    fun start(context: Context, port: Int, token: String): Boolean {
+    fun loadPolicy(sp: android.content.SharedPreferences): McpPolicy = McpPolicy(
+        bindLan = sp.getBoolean("bind_lan", false),
+        readOnly = sp.getBoolean("read_only", false),
+        allowRootShell = sp.getBoolean("allow_root_shell", false),
+        allowPaths = McpRules.parseLines(sp.getString("allow_paths", "") ?: ""),
+        denyPaths = McpRules.parseLines(sp.getString("deny_paths", "") ?: ""),
+        disabledCategories = sp.getStringSet("disabled_cats", emptySet())?.toSet() ?: emptySet()
+    )
+
+    private fun savePolicy(sp: android.content.SharedPreferences, p: McpPolicy) {
+        sp.edit()
+            .putBoolean("bind_lan", p.bindLan)
+            .putBoolean("read_only", p.readOnly)
+            .putBoolean("allow_root_shell", p.allowRootShell)
+            .putString("allow_paths", p.allowPaths.joinToString("\n"))
+            .putString("deny_paths", p.denyPaths.joinToString("\n"))
+            .putStringSet("disabled_cats", p.disabledCategories)
+            .apply()
+    }
+
+    fun currentPolicy(context: Context): McpPolicy =
+        loadPolicy(context.getSharedPreferences(PREFS, Context.MODE_PRIVATE))
+
+    fun start(context: Context, port: Int, token: String, policy: McpPolicy? = null): Boolean {
         stop()
         val app = context.applicationContext
+        val sp = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val pol = policy ?: loadPolicy(sp)
+        if (pol.bindLan && token.isBlank()) {
+            _state.value = _state.value.copy(
+                running = false, port = port, token = token, policy = pol,
+                lastError = "局域网访问必须设置访问令牌"
+            )
+            sp.edit().putBoolean("enabled", false).apply()
+            return false
+        }
         return runCatching {
             val socket = ServerSocket()
             socket.reuseAddress = true
-            socket.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 16)
+            val host = if (pol.bindLan) "0.0.0.0" else "127.0.0.1"
+            socket.bind(InetSocketAddress(InetAddress.getByName(host), port), 16)
             socket.soTimeout = 0
             server = socket
             stopped = false
-            _state.value = _state.value.copy(running = true, port = port, token = token, lastError = null, logs = emptyList())
-            app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            _state.value = _state.value.copy(
+                running = true, port = port, token = token, lastError = null,
+                logs = emptyList(), policy = pol
+            )
+            sp.edit()
                 .putBoolean("enabled", true).putInt("port", port).putString("token", token).apply()
+            savePolicy(sp, pol)
             acceptThread = Thread({ acceptLoop(app, socket) }, "mcp-accept").also {
                 it.isDaemon = true
                 it.start()
@@ -98,6 +145,34 @@ object Mcp {
         if (enabled) start(context, port, token) else {
             stop()
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean("enabled", false).apply()
+        }
+    }
+
+    /** 更新访问令牌；停止状态下也落盘，运行中则立即用新令牌重启 */
+    fun setToken(context: Context, token: String) {
+        val app = context.applicationContext
+        val sp = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        sp.edit().putString("token", token).apply()
+        val old = _state.value
+        if (old.running) {
+            start(app, old.port, token)
+        } else {
+            _state.value = old.copy(token = token)
+        }
+    }
+
+    /** 更新访问策略并立即生效（运行中会用新策略重启监听） */
+    fun setPolicy(context: Context, policy: McpPolicy) {
+        val app = context.applicationContext
+        val sp = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        savePolicy(sp, policy)
+        val old = _state.value
+        if (old.running) {
+            val token = old.token.ifBlank { sp.getString("token", "") ?: "" }
+            val port = old.port.takeIf { it in 1024..65535 } ?: sp.getInt("port", 8686)
+            start(app, port, token, policy)
+        } else {
+            _state.value = old.copy(policy = policy)
         }
     }
 
@@ -146,18 +221,7 @@ object Mcp {
                 respond(c, 204, "text/plain; charset=utf-8", "")
                 return
             }
-            if (method == "GET") {
-                val info = "SunDocument MCP\n" +
-                    "endpoint: http://127.0.0.1:${_state.value.port}/mcp\n" +
-                    "auth: Bearer <token>\n" +
-                    "tools: ${TOOLS.size}\n"
-                respond(c, 200, "text/plain; charset=utf-8", info)
-                return
-            }
-            if (method != "POST") {
-                respond(c, 405, "text/plain; charset=utf-8", "只接受 POST /mcp")
-                return
-            }
+            // 鉴权放在最前面：即使只是 GET 探测接口，也不该在局域网里被随意读取
             val token = _state.value.token
             if (token.isNotEmpty()) {
                 val given = auth.removePrefix("Bearer ").trim()
@@ -166,6 +230,21 @@ object Mcp {
                     respond(c, 401, "application/json", errorJson(null, -32001, "token 无效"))
                     return
                 }
+            }
+            if (method == "GET") {
+                val pol = _state.value.policy
+                val info = "SunDocument MCP\n" +
+                    "endpoint: http://${if (pol.bindLan) "0.0.0.0" else "127.0.0.1"}:${_state.value.port}/mcp\n" +
+                    "auth: Bearer <token>\n" +
+                    "bind: ${if (pol.bindLan) "lan" else "localhost"}\n" +
+                    "read_only: ${pol.readOnly}\n" +
+                    "tools: ${TOOLS.count { pol.categoryEnabled(it.category) }}\n"
+                respond(c, 200, "text/plain; charset=utf-8", info)
+                return
+            }
+            if (method != "POST") {
+                respond(c, 405, "text/plain; charset=utf-8", "只接受 POST /mcp")
+                return
             }
             if (target.trimEnd('/').let { it != "/mcp" && it != "" }) {
                 respond(c, 404, "text/plain; charset=utf-8", "未知路径 $target")
@@ -264,11 +343,17 @@ object Mcp {
             """{"protocolVersion":${json(v)},"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"SunDocument","version":"${com.suibian.sunfile.BuildConfig.VERSION_NAME}"}}"""
         }
         "ping" -> "{}"
-        "tools/list" -> """{"tools":[${TOOLS.joinToString(",") { it.schema }}]}"""
+        "tools/list" -> {
+            val pol = _state.value.policy
+            """{"tools":[${TOOLS.filter { pol.categoryEnabled(it.category) }.joinToString(",") { it.schema }}]}"""
+        }
         "tools/call" -> {
             val name = params["name"] as? String ?: ""
             val args = params["arguments"] as? Map<*, *> ?: emptyMap<Any, Any>()
             val tool = TOOLS.firstOrNull { it.name == name } ?: error("未知工具 $name")
+            McpRules.toolBlocked(tool.name, tool.category, tool.write, args, _state.value.policy)?.let {
+                throw SecurityException("已拒绝：$it")
+            }
             val output = runCatching { tool.run(context, args) }
             output.fold(
                 onSuccess = { """{"content":[{"type":"text","text":${json(it)}}],"isError":false}""" },
@@ -307,6 +392,8 @@ object Mcp {
 
     private class Tool(
         val name: String,
+        val category: String,
+        val write: Boolean = false,
         val description: String,
         val props: String,
         val required: List<String> = emptyList(),
@@ -316,11 +403,31 @@ object Mcp {
             get() = """{"name":${json(name)},"description":${json(description)},"inputSchema":{"type":"object","properties":$props,"required":[${required.joinToString(",") { json(it) }}]}}"""
     }
 
+    private fun readCapped(input: java.io.InputStream, max: Int): ByteArray {
+        val out = ByteArrayOutputStream(minOf(max, 1 shl 20))
+        val buf = ByteArray(8192)
+        var total = 0
+        while (total < max) {
+            val n = input.read(buf, 0, minOf(buf.size, max - total))
+            if (n < 0) break
+            out.write(buf, 0, n)
+            total += n
+        }
+        return out.toByteArray()
+    }
+
+    private fun textOrBase64(bytes: ByteArray): String {
+        if (bytes.isEmpty()) return "(空)"
+        val text = runCatching { String(bytes, Charsets.UTF_8) }.getOrDefault("")
+        val binary = text.any { it.code < 9 } || text.count { it == '\uFFFD' } > 4
+        return if (binary) "base64:\n" + Base64.getEncoder().encodeToString(bytes) else text
+    }
+
     private val TOOLS = listOf(
         Tool(
-            "device_info",
-            "设备与应用信息：型号、系统版本、存储占用、当前工作目录",
-            "{}"
+            "device_info", "files",
+            description = "设备与应用信息：型号、系统版本、存储占用、当前工作目录",
+            props = "{}"
         ) { ctx, _ ->
             val stat = File("/").let { android.os.StatFs(it.path) }
             buildString {
@@ -333,9 +440,9 @@ object Mcp {
             }
         },
         Tool(
-            "list_dir",
-            "列出目录内容。未授权目录会自动尝试用 Root shell 读取",
-            """{"path":{"type":"string","description":"绝对路径，默认 /"}}"""
+            "list_dir", "files",
+            description = "列出目录内容。未授权目录会自动尝试用 Root shell 读取",
+            props = """{"path":{"type":"string","description":"绝对路径，默认 /"}}"""
         ) { _, args ->
             val path = str(args, "path") ?: "/"
             val dir = File(path)
@@ -354,26 +461,17 @@ object Mcp {
             }
         },
         Tool(
-            "read_file",
-            "读取文本文件；二进制文件返回 base64",
-            """{"path":{"type":"string"},"max_bytes":{"type":"integer","description":"默认 262144"}}""",
-            listOf("path")
+            "read_file", "files",
+            description = "读取文本文件；二进制文件返回 base64",
+            props = """{"path":{"type":"string"},"max_bytes":{"type":"integer","description":"默认 262144"}}""",
+            required = listOf("path")
         ) { _, args ->
             val path = str(args, "path") ?: error("缺少 path")
             val max = (num(args, "max_bytes") ?: 262_144).coerceIn(1, 4 * 1024 * 1024)
             val file = File(path)
             if (!file.exists()) error("文件不存在：$path")
             val bytes = if (file.canRead()) {
-                file.inputStream().use { input ->
-                    val out = ByteArrayOutputStream()
-                    val buf = ByteArray(8192)
-                    while (out.size() < max) {
-                        val n = input.read(buf, 0, minOf(buf.size, max - out.size()))
-                        if (n < 0) break
-                        out.write(buf, 0, n)
-                    }
-                    out.toByteArray()
-                }
+                file.inputStream().use { input -> readCapped(input, max) }
             } else {
                 Shell.readAll(path, max.toLong())
             }
@@ -385,19 +483,20 @@ object Mcp {
             else text
         },
         Tool(
-            "write_file",
-            "写入文本文件（覆盖）。content 以 base64: 开头时按 base64 解码",
-            """{"path":{"type":"string"},"content":{"type":"string"}}""",
-            listOf("path", "content")
+            "write_file", "write", write = true,
+            description = "写入文本文件（覆盖）。content 以 base64: 开头时按 base64 解码",
+            props = """{"path":{"type":"string"},"content":{"type":"string"}}""",
+            required = listOf("path", "content")
         ) { _, args ->
             val path = str(args, "path") ?: error("缺少 path")
             val content = str(args, "content") ?: ""
             val file = File(path)
+            val bytes = decodeContent(content)
+            SpaceGuard.require(file.parentFile ?: File("/"), bytes.size.toLong(), "写入")
             val ok = if (file.parentFile?.canWrite() != false) {
-                runCatching { file.writeBytes(decodeContent(content)); true }.getOrDefault(false)
+                runCatching { file.writeBytes(bytes); true }.getOrDefault(false)
             } else false
             if (!ok) {
-                val bytes = decodeContent(content)
                 val temp = File.createTempFile("mcp", ".bin")
                 temp.writeBytes(bytes)
                 val moved = Shell.sh("mkdir -p ${Shell.q(file.parent.orEmpty())} && cp ${Shell.q(temp.absolutePath)} ${Shell.q(path)} && chmod 644 ${Shell.q(path)}")
@@ -407,10 +506,10 @@ object Mcp {
             "已写入 $path · ${Fmt.size(file.length().takeIf { it > 0 } ?: content.length.toLong())}"
         },
         Tool(
-            "file_info",
-            "文件详情：大小、时间、权限、是否可读",
-            """{"path":{"type":"string"}}""",
-            listOf("path")
+            "file_info", "files",
+            description = "文件详情：大小、时间、权限、是否可读",
+            props = """{"path":{"type":"string"}}""",
+            required = listOf("path")
         ) { _, args ->
             val path = str(args, "path") ?: error("缺少 path")
             val f = File(path)
@@ -428,10 +527,10 @@ object Mcp {
             }
         },
         Tool(
-            "search",
-            "按名称递归搜索，可选内容包含",
-            """{"root":{"type":"string"},"query":{"type":"string"},"contains":{"type":"string"},"limit":{"type":"integer","description":"默认 100"}}""",
-            listOf("root", "query")
+            "search", "files",
+            description = "按名称递归搜索，可选内容包含",
+            props = """{"root":{"type":"string"},"query":{"type":"string"},"contains":{"type":"string"},"limit":{"type":"integer","description":"默认 100"}}""",
+            required = listOf("root", "query")
         ) { _, args ->
             val root = File(str(args, "root") ?: "/")
             val q = (str(args, "query") ?: "").lowercase()
@@ -458,20 +557,94 @@ object Mcp {
             if (hits.isEmpty()) "没有匹配项（扫描 $scanned 项）" else hits.distinct().joinToString("\n") + "\n\n共 ${hits.distinct().size} 项"
         },
         Tool(
-            "archive_list",
-            "列出压缩包内容（zip / 7z / rar / tar 族）",
-            """{"path":{"type":"string"}}""",
-            listOf("path")
+            "file_hash", "files",
+            description = "计算文件的 SHA-256 与大小",
+            props = """{"path":{"type":"string"}}""",
+            required = listOf("path")
+        ) { _, args ->
+            val path = str(args, "path") ?: error("缺少 path")
+            val f = File(path)
+            if (!f.isFile) error("文件不存在：$path")
+            val md = MessageDigest.getInstance("SHA-256")
+            f.inputStream().use { input ->
+                val buf = ByteArray(128 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    md.update(buf, 0, n)
+                }
+            }
+            val hex = md.digest().joinToString("") { "%02x".format(it) }
+            "sha256: $hex\nsize: ${f.length()} (${Fmt.size(f.length())})"
+        },
+        Tool(
+            "text_diff", "files",
+            description = "对比两个文本文件，输出逐行差异（最多展示 300 行）",
+            props = """{"path_a":{"type":"string"},"path_b":{"type":"string"}}""",
+            required = listOf("path_a", "path_b")
+        ) { _, args ->
+            val a = File(str(args, "path_a") ?: error("缺少 path_a"))
+            val b = File(str(args, "path_b") ?: error("缺少 path_b"))
+            if (!a.isFile || !b.isFile) error("文件不存在")
+            val rows = Diff.lines(FileRepo.readText(a), FileRepo.readText(b))
+            val (add, del, same) = Diff.stats(rows)
+            buildString {
+                appendLine("+$add -$del =$same")
+                rows.take(300).forEach { r ->
+                    val sign = when (r.op) {
+                        Diff.Op.ADD -> "+"
+                        Diff.Op.DEL -> "-"
+                        Diff.Op.SAME -> " "
+                    }
+                    appendLine("$sign ${r.text}")
+                }
+                if (rows.size > 300) append("… 已截断，共 ${rows.size} 行差异（含相同行）")
+            }
+        },
+        Tool(
+            "archive_list", "archive",
+            description = "列出压缩包内容（zip / 7z / rar / tar 族）",
+            props = """{"path":{"type":"string"}}""",
+            required = listOf("path")
         ) { _, args ->
             val path = str(args, "path") ?: error("缺少 path")
             val items = FileRepo.archiveEntries(File(path))
             items.take(500).joinToString("\n") { "${if (it.isDir) "d" else "-"} ${"%10d".format(Locale.US, it.size)}  ${it.name}" }
         },
         Tool(
-            "shell",
-            "执行 shell 命令（应用 uid 或 Root）",
-            """{"command":{"type":"string"},"as_root":{"type":"boolean"}}""",
-            listOf("command")
+            "archive_read", "archive",
+            description = "读取压缩包内单个条目；文本直接返回，二进制返回 base64",
+            props = """{"path":{"type":"string"},"entry":{"type":"string"},"password":{"type":"string"},"max_bytes":{"type":"integer","description":"默认 262144"}}""",
+            required = listOf("path", "entry")
+        ) { _, args ->
+            val path = str(args, "path") ?: error("缺少 path")
+            val entry = str(args, "entry") ?: error("缺少 entry")
+            val max = (num(args, "max_bytes") ?: 262_144).coerceIn(1, 4 * 1024 * 1024)
+            textOrBase64(Archives.readEntry(File(path), entry, max.toLong(), str(args, "password")))
+        },
+        Tool(
+            "archive_extract", "archive", write = true,
+            description = "解压压缩包（条目留空则全部解压）到指定目录",
+            props = """{"path":{"type":"string"},"dest":{"type":"string"},"entry":{"type":"string"},"password":{"type":"string"}}""",
+            required = listOf("path", "dest")
+        ) { _, args ->
+            val path = str(args, "path") ?: error("缺少 path")
+            val dest = File(str(args, "dest") ?: error("缺少 dest")).apply { mkdirs() }
+            val entry = str(args, "entry")
+            val pw = str(args, "password")
+            if (entry != null) {
+                val out = Archives.extractEntry(File(path), entry, dest, pw)
+                "已解压到 ${out.absolutePath}"
+            } else {
+                val n = Archives.extractAll(File(path), dest, pw)
+                "已解压 $n 个条目到 ${dest.absolutePath}"
+            }
+        },
+        Tool(
+            "shell", "shell", write = true,
+            description = "执行 shell 命令（应用 uid；as_root 需要单独授权）",
+            props = """{"command":{"type":"string"},"as_root":{"type":"boolean"}}""",
+            required = listOf("command")
         ) { _, args ->
             val cmd = str(args, "command") ?: error("缺少 command")
             val root = (args["as_root"] as? Boolean) == true
@@ -483,10 +656,10 @@ object Mcp {
             }
         },
         Tool(
-            "copy_path",
-            "复制文件或目录",
-            """{"from":{"type":"string"},"to":{"type":"string"},"move":{"type":"boolean"}}""",
-            listOf("from", "to")
+            "copy_path", "write", write = true,
+            description = "复制文件或目录",
+            props = """{"from":{"type":"string"},"to":{"type":"string"},"move":{"type":"boolean"}}""",
+            required = listOf("from", "to")
         ) { _, args ->
             val from = str(args, "from") ?: error("缺少 from")
             val to = str(args, "to") ?: error("缺少 to")
@@ -496,10 +669,10 @@ object Mcp {
             if (!ok) error("操作失败，检查权限") else "完成 → $to"
         },
         Tool(
-            "read_package",
-            "读取 APK 基本信息：包名、版本、SDK、权限数、组件数",
-            """{"path":{"type":"string"}}""",
-            listOf("path")
+            "read_package", "apk",
+            description = "读取 APK 基本信息：包名、版本、SDK、权限数、组件数",
+            props = """{"path":{"type":"string"}}""",
+            required = listOf("path")
         ) { ctx, args ->
             val path = str(args, "path") ?: error("缺少 path")
             val info = ctx.packageManager.getPackageArchiveInfo(path, 0) ?: error("不是可解析的 APK")
@@ -514,6 +687,117 @@ object Mcp {
                 appendLine("permissions: ${info.requestedPermissions?.size ?: 0}")
                 append("activities: ${info.activities?.size ?: 0}  services: ${info.services?.size ?: 0}")
             }
+        },
+        Tool(
+            "apk_manifest", "apk",
+            description = "反编译 APK 的 AndroidManifest.xml 为可读 XML 文本",
+            props = """{"path":{"type":"string"}}""",
+            required = listOf("path")
+        ) { _, args ->
+            val path = str(args, "path") ?: error("缺少 path")
+            val xml = ZipFile(File(path)).use { zip ->
+                val entry = zip.getEntry("AndroidManifest.xml") ?: error("APK 内缺少 AndroidManifest.xml")
+                val bytes = zip.getInputStream(entry).use { readCapped(it, 8 * 1024 * 1024) }
+                Axml.decode(bytes)
+            }
+            if (xml.length > 200_000) xml.take(200_000) + "\n…（已截断）" else xml
+        },
+        Tool(
+            "apk_resources", "apk",
+            description = "读取 APK 的 resources.arsc 资源表，可按类型/名称/值关键字过滤",
+            props = """{"path":{"type":"string"},"query":{"type":"string"},"limit":{"type":"integer","description":"默认 200"}}""",
+            required = listOf("path")
+        ) { _, args ->
+            val path = str(args, "path") ?: error("缺少 path")
+            val limit = (num(args, "limit") ?: 200).coerceIn(1, 1000)
+            val bytes = ZipFile(File(path)).use { zip ->
+                val entry = zip.getEntry("resources.arsc") ?: error("APK 内缺少 resources.arsc")
+                zip.getInputStream(entry).use { readCapped(it, 64 * 1024 * 1024) }
+            }
+            val table = Arsc.parse(bytes)
+            if (table.error != null) error("资源表解析失败：${table.error}")
+            val q = (str(args, "query") ?: "").trim()
+            val hits = if (q.isEmpty()) table.entries else table.entries.filter {
+                it.kind.contains(q, true) || it.name.contains(q, true) || it.text.contains(q, true)
+            }
+            buildString {
+                appendLine("packages: ${table.packages.joinToString()}")
+                appendLine("entries: ${table.entries.size}  matched: ${hits.size}")
+                hits.take(limit).forEach { e ->
+                    val cfg = if (e.config.isNotEmpty()) " [${e.config}]" else ""
+                    appendLine("0x%08x %s/%s%s = %s".format(Locale.US, e.resId, e.kind, e.name, cfg, e.text))
+                }
+                if (hits.size > limit) append("… 还有 ${hits.size - limit} 条，可用 query 缩小范围")
+            }
+        },
+        Tool(
+            "apk_classes", "apk",
+            description = "列出或搜索 APK 内的类/方法/字段（按 dex 索引，不生成 smali）",
+            props = """{"path":{"type":"string"},"query":{"type":"string"},"limit":{"type":"integer","description":"默认 200"}}""",
+            required = listOf("path")
+        ) { _, args ->
+            val path = str(args, "path") ?: error("缺少 path")
+            val q = str(args, "query")?.lowercase()
+            val limit = (num(args, "limit") ?: 200).coerceIn(1, 1000)
+            ZipFile(File(path)).use { zip ->
+                val dexNames = ArrayList<String>()
+                val en = zip.entries()
+                while (en.hasMoreElements()) {
+                    val n = en.nextElement().name
+                    if (Regex("^classes\\d*\\.dex$").matches(n)) dexNames.add(n)
+                }
+                dexNames.sort()
+                if (dexNames.isEmpty()) error("APK 内没有 dex 文件")
+                val out = ArrayList<String>()
+                var classes = 0
+                var methods = 0
+                for (name in dexNames) {
+                    val entry = zip.getEntry(name) ?: continue
+                    val bytes = zip.getInputStream(entry).use { readCapped(it, 64 * 1024 * 1024) }
+                    val dex = runCatching { DexIndex.read(bytes) }
+                        .getOrElse { error("解析 $name 失败：${it.message}") }
+                    classes += dex.classes.size
+                    for (c in dex.classes) {
+                        methods += c.methods.size
+                        if (q == null) {
+                            out.add(c.name)
+                        } else if (c.name.lowercase().contains(q)) {
+                            out.add(c.name)
+                        } else {
+                            val m = c.methods.filter {
+                                it.name.contains(q, true) || it.descriptor.contains(q, true)
+                            }
+                            if (m.isNotEmpty()) {
+                                out.add("${c.name}: " + m.take(5).joinToString(", ") { "${it.name}${it.descriptor}" })
+                            } else {
+                                val f = c.fields.filter { it.name.contains(q, true) }
+                                if (f.isNotEmpty()) out.add("${c.name}: " + f.take(5).joinToString(", ") { it.name })
+                            }
+                        }
+                        if (out.size > limit + 200) break
+                    }
+                    if (out.size > limit + 200) break
+                }
+                buildString {
+                    appendLine("classes: $classes  methods: $methods  dex: ${dexNames.size}")
+                    out.take(limit).forEach { appendLine(it) }
+                    if (out.size > limit) append("… 已截断，共命中 ${out.size} 条")
+                }
+            }
+        },
+        Tool(
+            "apk_sign", "apk", write = true,
+            description = "用应用内置密钥重签名 APK，输出到同目录的 xxx-signed.apk",
+            props = """{"path":{"type":"string"}}""",
+            required = listOf("path")
+        ) { ctx, args ->
+            val path = str(args, "path") ?: error("缺少 path")
+            val f = File(path)
+            if (!f.isFile) error("APK 不存在：$path")
+            SpaceGuard.require(f.parentFile ?: File("/"), f.length() + 1024 * 1024, "重签名")
+            val r = ApkSign.signToSibling(ctx, f)
+            if (!r.ok) error("重签名失败：${r.message}")
+            "已重签名 → ${r.output?.absolutePath ?: "?"}"
         }
     )
 
